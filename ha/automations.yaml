@@ -1,0 +1,38 @@
+# Beispiel-Automationen für Home Assistant. Entity-Namen und das Notify-Ziel anpassen!
+
+- alias: "Klingel Foto starten"
+  description: Meldet die Klingelzeit per MQTT an den Container.
+  mode: queued
+  max: 5
+  triggers:
+    - trigger: state
+      entity_id: binary_sensor.DEINE_KLINGEL_BESUCHER   # Klingeltaste (bei Reolink: „Besucher“)
+      to: "on"
+  actions:
+    - action: mqtt.publish
+      data:
+        topic: klingel/ring
+        payload: '{"ts": {{ now().timestamp() }}}'
+
+- alias: "Klingel Foto Meldung"
+  description: Zweite Meldung mit dem besten Foto, sobald der Container fertig ist.
+  mode: queued
+  max: 5
+  triggers:
+    - trigger: mqtt
+      topic: klingel/result
+  actions:
+    - action: notify.mobile_app_DEIN_HANDY
+      data:
+        title: "🔔 Es hat geklingelt"
+        message: >-
+          {{ 'Unbekannte Person' if trigger.payload_json.name == 'Unbekannt' else trigger.payload_json.name }}
+          an der Haustür ({{ trigger.payload_json.zeit[11:16] }} Uhr)
+        data:
+          tag: klingel
+          push:
+            sound: none
+            interruption-level: time-sensitive
+          attachment:
+            url: "{{ state_attr('image.klingel_foto_1', 'entity_picture') }}"
+            content-type: jpeg
