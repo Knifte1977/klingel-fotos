@@ -117,6 +117,30 @@ def verkleinern(img, breite=KLEIN_BREITE):
 
 
 # ---------------------------------------------------------------- Frigate
+MAX_ANTWORT = 25 * 1024 * 1024  # groessere Bildantworten werden verworfen
+
+
+def decode_antwort(r, was):
+    """Dekodiert eine Bildantwort. Liefert (img, raw) oder (None, None) bei
+    leerer, zu grosser oder ungueltiger Antwort."""
+    raw = r.content
+    if not raw:
+        log.info("%s: leere Antwort", was)
+        return None, None
+    if len(raw) > MAX_ANTWORT:
+        log.info("%s: Antwort zu gross (%d Byte)", was, len(raw))
+        return None, None
+    try:
+        img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error as e:
+        log.info("%s: Bild nicht lesbar (%s)", was, e)
+        return None, None
+    if img is None or img.size == 0:
+        log.info("%s: kein gueltiges Bild", was)
+        return None, None
+    return img, raw
+
+
 def fetch_frame(ts):
     url = f"{FRIGATE}/api/{CAMERA}/recordings/{ts:.2f}/snapshot.jpg"
     try:
@@ -127,9 +151,7 @@ def fetch_frame(ts):
     if r.status_code != 200:
         log.info("Bild %.2f: HTTP %s", ts, r.status_code)
         return None, None
-    arr = np.frombuffer(r.content, np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    return img, r.content
+    return decode_antwort(r, "Bild %.2f" % ts)
 
 
 def frigate_person(ts):
@@ -143,13 +165,21 @@ def frigate_person(ts):
         r = requests.get(f"{FRIGATE}/api/events", params={
             "cameras": CAMERA, "labels": "person",
             "after": ts - 15, "before": ts + 30, "limit": 10}, timeout=15)
+        if r.status_code != 200:
+            log.warning("Namenssuche: HTTP %s", r.status_code)
+            return "Unbekannt", None, None, None, None
         events = r.json()
     except (requests.RequestException, ValueError) as e:
         log.warning("Namenssuche: %s", e)
         return "Unbekannt", None, None, None, None
+    if not isinstance(events, list):
+        log.warning("Namenssuche: unerwartete Antwort von Frigate")
+        return "Unbekannt", None, None, None, None
     name, start, end = "Unbekannt", None, None
     best_id, best_top = None, None
     for e in events:
+        if not isinstance(e, dict):
+            continue
         sub = e.get("sub_label")
         if isinstance(sub, list):
             sub = sub[0] if sub else None
@@ -182,32 +212,29 @@ def fetch_event_crop(event_id):
     if r.status_code != 200:
         log.info("Frigate-Personenfoto: HTTP %s", r.status_code)
         return None, None
-    img = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
-    if img is None or img.size == 0:
-        log.info("Frigate-Personenfoto: kein gueltiges Bild")
-        return None, None
-    return img, r.content
+    return decode_antwort(r, "Frigate-Personenfoto")
 
 
 def fenster_offsets(ts, p_start, p_end):
     """Zeitpunkte (Sekunden relativ zur Klingelzeit) der zu holenden Bilder.
     Mit Frigate-Ereignis: von max(Start-0,5; Klingeln-8 s) bis
     min(Ende+0,5; Klingeln+5 s). Ohne Ereignis oder bei leerem Fenster:
-    die festen OFFSETS. Hoechstens MAX_GEHOLT Bilder."""
+    die festen OFFSETS. Hoechstens MAX_GEHOLT Bilder.
+    Liefert (offsets, im_fenster); im_fenster ist False bei festen OFFSETS."""
     if p_start is None or p_end is None:
-        return list(OFFSETS)[:MAX_GEHOLT]
+        return list(OFFSETS)[:MAX_GEHOLT], False
     lo = max(p_start - 0.5, ts - VORLAUF) - ts
     hi = min(p_end + 0.5, ts + NACHLAUF) - ts
     if hi < lo:
         log.info("Frigate-Person liegt ausserhalb von -%.0f...+%.0f s, "
                  "feste Zeitpunkte", VORLAUF, NACHLAUF)
-        return list(OFFSETS)[:MAX_GEHOLT]
+        return list(OFFSETS)[:MAX_GEHOLT], False
     n = int((hi - lo) / SCHRITT + 1e-9) + 1
     offs = [lo + k * SCHRITT for k in range(n)]
     if n > MAX_GEHOLT:  # gleichmaessig ausduennen
         idx = np.linspace(0, n - 1, MAX_GEHOLT).round().astype(int)
         offs = [offs[i] for i in idx]
-    return [round(o, 2) for o in offs]
+    return [round(o, 2) + 0.0 for o in offs], True
 
 
 def ausduennen(eintraege, bestes, maximum=MAX_ABGELEGT):
@@ -238,7 +265,10 @@ def process_ring(ts, publisher, now=None):
 
     # Frigates Personen-Ereignis bestimmt das Zeitfenster der Bilder.
     person_name, p_start, p_end, ev_id, ev_score = frigate_person(ts)
-    offsets = fenster_offsets(ts, p_start, p_end)
+    offsets, im_fenster = fenster_offsets(ts, p_start, p_end)
+    if not im_fenster:
+        # Ereignis passt nicht zur Klingelzeit: nicht dessen Foto verwenden
+        ev_id = None
     if p_start is not None:
         log.info("Frigate-Person von %+.1f s bis %+.1f s, Fenster %+.1f s bis "
                  "%+.1f s (%d Zeitpunkte)", p_start - ts, p_end - ts,
@@ -298,8 +328,9 @@ def process_ring(ts, publisher, now=None):
     scored = []
     for i, f in enumerate(behalten):
         off = f["offset"]
-        full_name = f"voll_{i:02d}_{off:+.1f}s.jpg"
-        crop_name = f"ausschnitt_{i:02d}_{off:+.1f}s.jpg"
+        off_name = round(off, 1) + 0.0  # kein "-0.0" im Dateinamen
+        full_name = f"voll_{i:02d}_{off_name:+.1f}s.jpg"
+        crop_name = f"ausschnitt_{i:02d}_{off_name:+.1f}s.jpg"
         with open(os.path.join(folder, full_name), "wb") as fh:
             fh.write(f["raw"])
         if f["art"] == "gesicht":
