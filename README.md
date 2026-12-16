@@ -10,12 +10,19 @@ mit Foto und einen Klingel-Verlauf im Dashboard.
 ## Was es macht
 
 1. Home Assistant meldet das Klingeln per MQTT (`klingel/ring`, `{"ts": <Unix-Zeit>}`).
-2. Der Container wartet 15 s (bis Frigate die Aufnahme geschrieben hat) und holt Bilder von **−3 bis +4 s**
-   um das Klingeln (Abstand 0,5 s) in voller Auflösung aus den Frigate-Aufnahmen.
-3. Welche Bilder gelten: Hat Frigate eine Person erkannt, nur Bilder aus deren Zeitfenster (funktioniert auch
-   nachts im Infrarotbild). Sonst Bilder mit erkanntem Gesicht oder Person; findet sich gar nichts, bleiben alle.
-4. Bewertung pro Bild: Gesichtsgröße × Schärfe (OpenCV), das beste wird als „beste_*.jpg“ markiert und zugeschnitten.
-5. Alles landet in `/data/<Datum_Uhrzeit>/` (Voll- und Ausschnittbilder, `meta.json`); Aufbewahrung 7 Tage.
+2. Der Container wartet 15 s (bis Frigate die Aufnahme geschrieben hat) und fragt Frigates **Personen-Ereignis** zum
+   Klingeln ab. Daraus ergibt sich das Zeitfenster: vom Beginn der Person (0,5 s davor) bis zu ihrem Ende (0,5 s danach),
+   begrenzt auf höchstens 8 s vor bis 5 s nach dem Klingeln. Aus diesem Fenster holt er Bilder im Abstand von 0,5 s in
+   voller Auflösung aus den Frigate-Aufnahmen (höchstens 24). Hat Frigate keine Person gefunden, gelten die festen
+   Zeitpunkte aus `OFFSETS`. Alle Zeitangaben (Dateinamen, Anzeige) sind Sekunden relativ zum Klingeln.
+3. Jedes Bild wird auf Gesichter geprüft (OpenCV, frontal und im Profil, auch gespiegelt). Eine Personenerkennung im
+   Bild selbst gibt es bewusst nicht mehr, sie lieferte an der Haustür zu viele Fehlalarme (Dachrinne, Türgriff).
+4. Beste Aufnahme: Gibt es Bilder mit Gesicht, gewinnt das mit dem höchsten Wert (Gesichtsgröße × Schärfe), zugeschnitten
+   auf das Gesicht. Sonst nimmt das Programm Frigates zugeschnittenes Personenfoto des Ereignisses, und wenn auch das
+   fehlt, das schärfste Gesamtbild nahe am Klingeln. Als „beste_*.jpg“ markiert, in `meta.json` steht die Quelle
+   (`gesicht`, `frigate` oder `vollbild`).
+5. Alles landet in `/data/<Datum_Uhrzeit>/` (höchstens 15 Bilder als Voll- und Ausschnittbild, `meta.json`; der
+   Ausschnitt ist bei Gesicht der Gesichtszuschnitt, sonst das verkleinerte Gesamtbild); Aufbewahrung 7 Tage.
 6. Der Name kommt aus Frigates Gesichtserkennung (sonst „Unbekannt“).
 7. Ausgabe per MQTT: `klingel/result` und per MQTT-Discovery `image.klingel_foto_1…5` sowie
    `sensor.klingel_verlauf` (Attribut `events`) für Dashboards.
@@ -53,7 +60,7 @@ services:
 ```
 
 Weitere Variablen (alle optional): `MQTT_PORT` (1883), `DELAY` (15 s), `KEEP_DAYS` (7), `SLOTS` (5, Zahl der Bild-
-Entitäten), `LOCATION`, `OFFSETS` (Zeitpunkte relativ zum Klingeln, Standard `-3,-2.5,…,4`), `DATA_DIR`.
+Entitäten), `LOCATION`, `OFFSETS` (feste Zeitpunkte relativ zum Klingeln, nur genutzt, wenn Frigate keine Person erkannt hat; Standard `-3,-2.5,…,4`), `DATA_DIR`.
 
 ## Home Assistant
 

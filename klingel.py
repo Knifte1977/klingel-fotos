@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Klingel-Fotos: holt nach dem Klingeln Bilder in voller Aufloesung aus den
-Frigate-Aufnahmen, waehlt das beste Gesichtsbild, schneidet zu, speichert alles
-und meldet das Ergebnis per MQTT an Home Assistant.
+Frigate-Aufnahmen, waehlt das beste Gesichtsbild (sonst Frigates eigenes
+Personenfoto), schneidet zu, speichert alles und meldet das Ergebnis per MQTT
+an Home Assistant. Das Zeitfenster der Bilder richtet sich nach Frigates
+Personen-Ereignis.
 
 MQTT-Themen:
   klingel/ring    <- Home Assistant: {"ts": <Unix-Zeit des Klingelns>}
@@ -27,6 +29,12 @@ DATA = os.environ.get("DATA_DIR", "/data")
 DELAY = float(os.environ.get("DELAY", "15"))
 KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "7"))
 SLOTS = int(os.environ.get("SLOTS", "5"))
+MAX_GEHOLT = 24      # hoechstens so viele Bilder aus Frigate holen
+MAX_ABGELEGT = 15    # hoechstens so viele Bilder (voll + Ausschnitt) ablegen
+SCHRITT = 0.5        # Abstand der Bilder im Frigate-Zeitfenster (Sekunden)
+VORLAUF = 8.0        # Fenster beginnt hoechstens so viele Sekunden vor dem Klingeln
+NACHLAUF = 5.0       # und endet hoechstens so viele Sekunden danach
+KLEIN_BREITE = 480   # Breite des verkleinerten Gesamtbilds als Ausschnitt
 LOCATION = os.environ.get("LOCATION", "Haustür")
 OFFSETS = [float(x) for x in os.environ.get(
     "OFFSETS", "-3,-2.5,-2,-1.5,-1,-0.5,0,0.5,1,1.5,2,2.5,3,3.5,4").split(",")]
@@ -42,8 +50,11 @@ _face = cv2.CascadeClassifier(
 if _face.empty():
     raise SystemExit("Gesichts-Modell nicht gefunden: opencv-python-headless "
                      "(4.x) installieren")
-_hog = cv2.HOGDescriptor()
-_hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+# Profil-Gesichter sind optional: fehlt die Datei, wird nur frontal gesucht.
+_profil = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_profileface.xml")
+if _profil.empty():
+    _profil = None
 
 
 # ----------------------------------------------------------------- Bilder
@@ -54,27 +65,26 @@ def sharpness(gray):
 
 
 def detect_face(img):
+    """Sucht Gesichter frontal und im Profil (auch am gespiegelten Bild).
+    Liefert das groesste Gesicht als (x, y, breite, hoehe) oder None."""
     h, w = img.shape[:2]
     scale = 1280.0 / w if w > 1280 else 1.0
     small = cv2.resize(img, None, fx=scale, fy=scale) if scale != 1 else img
     gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
-    faces = _face.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
-    if len(faces) == 0:
+    sw = gray.shape[1]
+    kandidaten = [tuple(f) for f in
+                  _face.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))]
+    if _profil is not None:
+        for f in _profil.detectMultiScale(gray, 1.1, 5, minSize=(40, 40)):
+            kandidaten.append(tuple(f))
+        # Profil schaut im Modell nach einer Seite: gespiegelt die andere
+        for x, y, fw, fh in _profil.detectMultiScale(
+                cv2.flip(gray, 1), 1.1, 5, minSize=(40, 40)):
+            kandidaten.append((sw - x - fw, y, fw, fh))
+    if not kandidaten:
         return None
-    x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+    x, y, fw, fh = max(kandidaten, key=lambda f: f[2] * f[3])
     return tuple(int(v / scale) for v in (x, y, fw, fh))
-
-
-def detect_person(img):
-    h, w = img.shape[:2]
-    scale = 800.0 / w
-    small = cv2.resize(img, None, fx=scale, fy=scale)
-    rects, _ = _hog.detectMultiScale(small, winStride=(8, 8),
-                                     padding=(8, 8), scale=1.05)
-    if len(rects) == 0:
-        return None
-    x, y, pw, ph = max(rects, key=lambda r: r[2] * r[3])
-    return tuple(int(v / scale) for v in (x, y, pw, ph))
 
 
 def clamp_box(x0, y0, x1, y1, w, h):
@@ -82,7 +92,8 @@ def clamp_box(x0, y0, x1, y1, w, h):
 
 
 def analyse(img):
-    """Liefert (score, crop_box, art) fuer ein Bild."""
+    """Liefert (score, crop_box, art) fuer ein Bild. art ist "gesicht" oder
+    "nichts" (kein Gesicht gefunden, Zuschnitt = ganzes Bild)."""
     h, w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     face = detect_face(img)
@@ -92,15 +103,17 @@ def analyse(img):
         box = clamp_box(x - 0.8 * fw, y - 0.9 * fh, x + 1.8 * fw,
                         y + 2.8 * fh, w, h)
         return fw * (s ** 0.5), box, "gesicht"
-    person = detect_person(img)
-    if person:
-        x, y, pw, ph = person
-        head = gray[y:y + max(1, ph // 3), x:x + pw]
-        s = sharpness(head) if head.size else 0.0
-        box = clamp_box(x - 0.1 * pw, y - 0.05 * ph, x + 1.1 * pw,
-                        y + 1.05 * ph, w, h)
-        return 0.1 * pw * (s ** 0.5), box, "person"
     return 0.0, (0, 0, w, h), "nichts"
+
+
+def verkleinern(img, breite=KLEIN_BREITE):
+    """Verkleinert auf die gegebene Breite (nie vergroessern)."""
+    h, w = img.shape[:2]
+    if w <= breite:
+        return img
+    f = breite / w
+    return cv2.resize(img, (breite, max(1, int(h * f))),
+                      interpolation=cv2.INTER_AREA)
 
 
 # ---------------------------------------------------------------- Frigate
@@ -122,8 +135,10 @@ def fetch_frame(ts):
 def frigate_person(ts):
     """Fragt Frigates Personen-Ereignis rund um das Klingeln ab.
 
-    Liefert (name, start, ende). Frigate erkennt Personen auch im Dunkeln (IR)
-    zuverlaessig; start/ende sind None, wenn kein Ereignis gefunden wurde."""
+    Liefert (name, start, ende, ereignis_id, top_score). Frigate erkennt
+    Personen auch im Dunkeln (IR) zuverlaessig. start/ende umfassen alle
+    gefundenen Ereignisse; id und top_score gehoeren zum Ereignis mit dem
+    hoechsten top_score. Ohne Ereignis sind start/ende/id/top_score None."""
     try:
         r = requests.get(f"{FRIGATE}/api/events", params={
             "cameras": CAMERA, "labels": "person",
@@ -131,8 +146,9 @@ def frigate_person(ts):
         events = r.json()
     except (requests.RequestException, ValueError) as e:
         log.warning("Namenssuche: %s", e)
-        return "Unbekannt", None, None
+        return "Unbekannt", None, None, None, None
     name, start, end = "Unbekannt", None, None
+    best_id, best_top = None, None
     for e in events:
         sub = e.get("sub_label")
         if isinstance(sub, list):
@@ -144,7 +160,72 @@ def frigate_person(ts):
             end = s1 if end is None else max(end, s1)
         if sub and name == "Unbekannt":
             name = str(sub)
-    return name, start, end
+        top = (e.get("data") or {}).get("top_score", e.get("top_score"))
+        try:
+            top = float(top) if top is not None else None
+        except (TypeError, ValueError):
+            top = None
+        if e.get("id") and (best_id is None or (top or 0) > (best_top or 0)):
+            best_id, best_top = e["id"], top
+    return name, start, end, best_id, best_top
+
+
+def fetch_event_crop(event_id):
+    """Frigates zugeschnittenes Personenfoto des Ereignisses.
+    Liefert (img, raw) oder (None, None), wenn es nicht abrufbar ist."""
+    url = f"{FRIGATE}/api/events/{event_id}/snapshot.jpg"
+    try:
+        r = requests.get(url, params={"crop": 1, "quality": 95}, timeout=20)
+    except requests.RequestException as e:
+        log.warning("Frigate-Personenfoto: %s", e)
+        return None, None
+    if r.status_code != 200:
+        log.info("Frigate-Personenfoto: HTTP %s", r.status_code)
+        return None, None
+    img = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        log.info("Frigate-Personenfoto: kein gueltiges Bild")
+        return None, None
+    return img, r.content
+
+
+def fenster_offsets(ts, p_start, p_end):
+    """Zeitpunkte (Sekunden relativ zur Klingelzeit) der zu holenden Bilder.
+    Mit Frigate-Ereignis: von max(Start-0,5; Klingeln-8 s) bis
+    min(Ende+0,5; Klingeln+5 s). Ohne Ereignis oder bei leerem Fenster:
+    die festen OFFSETS. Hoechstens MAX_GEHOLT Bilder."""
+    if p_start is None or p_end is None:
+        return list(OFFSETS)[:MAX_GEHOLT]
+    lo = max(p_start - 0.5, ts - VORLAUF) - ts
+    hi = min(p_end + 0.5, ts + NACHLAUF) - ts
+    if hi < lo:
+        log.info("Frigate-Person liegt ausserhalb von -%.0f...+%.0f s, "
+                 "feste Zeitpunkte", VORLAUF, NACHLAUF)
+        return list(OFFSETS)[:MAX_GEHOLT]
+    n = int((hi - lo) / SCHRITT + 1e-9) + 1
+    offs = [lo + k * SCHRITT for k in range(n)]
+    if n > MAX_GEHOLT:  # gleichmaessig ausduennen
+        idx = np.linspace(0, n - 1, MAX_GEHOLT).round().astype(int)
+        offs = [offs[i] for i in idx]
+    return [round(o, 2) for o in offs]
+
+
+def ausduennen(eintraege, bestes, maximum=MAX_ABGELEGT):
+    """Waehlt hoechstens `maximum` Eintraege (chronologisch sortiert).
+    Das beste und Gesichtsbilder bleiben; der Rest wird gleichmaessig verteilt."""
+    if len(eintraege) <= maximum:
+        return list(eintraege)
+    muss = [e for e in eintraege if e is bestes]
+    gesichter = sorted((e for e in eintraege
+                        if e["art"] == "gesicht" and e is not bestes),
+                       key=lambda e: -e["score"])
+    muss += gesichter[:max(0, maximum - len(muss))]
+    frei = maximum - len(muss)
+    rest = [e for e in eintraege if all(e is not m for m in muss)]
+    if frei > 0 and rest:
+        idx = np.linspace(0, len(rest) - 1, min(frei, len(rest)))
+        muss += [rest[i] for i in sorted(set(idx.round().astype(int)))]
+    return [e for e in eintraege if any(e is m for m in muss)]
 
 
 # ---------------------------------------------------------------- Ablauf
@@ -155,60 +236,109 @@ def process_ring(ts, publisher, now=None):
         log.info("Warte %.0f s auf die Aufnahme", wait)
         time.sleep(wait)
 
-    frames = []  # (offset, img, raw)
-    for off in OFFSETS:
+    # Frigates Personen-Ereignis bestimmt das Zeitfenster der Bilder.
+    person_name, p_start, p_end, ev_id, ev_score = frigate_person(ts)
+    offsets = fenster_offsets(ts, p_start, p_end)
+    if p_start is not None:
+        log.info("Frigate-Person von %+.1f s bis %+.1f s, Fenster %+.1f s bis "
+                 "%+.1f s (%d Zeitpunkte)", p_start - ts, p_end - ts,
+                 offsets[0], offsets[-1], len(offsets))
+    else:
+        log.info("Kein Frigate-Personen-Ereignis, feste Zeitpunkte %+.1f s "
+                 "bis %+.1f s (%d)", offsets[0], offsets[-1], len(offsets))
+
+    # Bilder holen und auf Gesichter pruefen (chronologisch)
+    frames = []  # Eintraege mit Bild, Rohdaten, Wert, Zuschnitt, Art
+    for off in offsets:
         img, raw = fetch_frame(ts + off)
-        if img is not None:
-            frames.append((off, img, raw))
+        if img is None:
+            continue
+        score, box, art = analyse(img)
+        if art == "gesicht":
+            log.info("%+.1f s: gesicht, Wert %.1f", off, score)
+        else:
+            log.info("%+.1f s: kein Gesicht", off)
+        frames.append({"offset": off, "img": img, "raw": raw, "score": score,
+                       "box": box, "art": art,
+                       "schaerfe": sharpness(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))})
     if not frames:
         log.error("Keine Bilder fuer %s", ts)
         publisher.result({"ts": ts, "name": "Unbekannt", "fehler": "keine Bilder"})
         return None
 
+    # Beste Aufnahme: 1. Gesicht, 2. Frigates Personenfoto, 3. Vollbild
+    gesichter = [f for f in frames if f["art"] == "gesicht"]
+    best_frame = None       # Bild aus dem Fenster, das als beste dient
+    frigate_img = frigate_raw = None
+    if gesichter:
+        best_frame = max(gesichter, key=lambda f: f["score"])
+        quelle = "gesicht"
+    else:
+        if ev_id:
+            frigate_img, frigate_raw = fetch_event_crop(ev_id)
+        if frigate_img is not None:
+            quelle = "frigate"
+        else:
+            # schaerfstes Bild unter den der Klingelzeit naechsten
+            nah = sorted(frames, key=lambda f: abs(f["offset"]))[:5]
+            best_frame = max(nah, key=lambda f: f["schaerfe"])
+            quelle = "vollbild"
+    log.info("Beste Aufnahme: Quelle %s%s", quelle,
+             f" ({best_frame['offset']:+.1f} s)" if best_frame else "")
+
+    # Welche Bilder abgelegt werden: hoechstens MAX_ABGELEGT
+    behalten = ausduennen(frames, best_frame)
+    if len(behalten) < len(frames):
+        log.info("%d von %d Bildern abgelegt", len(behalten), len(frames))
+
     t = dt.datetime.fromtimestamp(ts)
     folder = os.path.join(DATA, t.strftime("%Y-%m-%d_%H-%M-%S"))
     os.makedirs(folder, exist_ok=True)
 
-    # Erst alle Bilder bewerten. Welche Bilder abgelegt werden:
-    # 1. Hat Frigate eine Person erkannt, gelten nur Bilder aus deren Zeitfenster
-    #    (auch im Dunkeln, wo Gesichts-/Personenerkennung im Bild selbst
-    #    leicht Fehlalarme an Tuer und Klingel meldet).
-    # 2. Sonst: Bilder ohne Gesicht und ohne Person fliegen raus.
-    # 3. Ist gar nichts erkannt, bleiben alle erhalten.
-    person_name, p_start, p_end = frigate_person(ts)
-    analysiert = [(i, off, img, raw) + analyse(img) for i, (off, img, raw) in enumerate(frames)]
-    behalten = []
-    if p_start is not None:
-        behalten = [a for a in analysiert
-                    if p_start - 1.0 <= ts + a[1] <= p_end + 0.5]
-        log.info("Frigate-Person von %+.1f s bis %+.1f s", p_start - ts, p_end - ts)
-    if not behalten:
-        behalten = [a for a in analysiert if a[6] != "nichts"] or analysiert
-    for i, off, _img, _raw, _score, _box, art in analysiert:
-        if all(a[0] != i for a in behalten):
-            log.info("%+.1f s: %s, Bild wird nicht abgelegt", off, art)
-
     scored = []
-    for i, off, img, raw, score, box, art in behalten:
+    for i, f in enumerate(behalten):
+        off = f["offset"]
         full_name = f"voll_{i:02d}_{off:+.1f}s.jpg"
-        with open(os.path.join(folder, full_name), "wb") as f:
-            f.write(raw)
-        x0, y0, x1, y1 = box
-        crop = img[y0:y1, x0:x1]
         crop_name = f"ausschnitt_{i:02d}_{off:+.1f}s.jpg"
+        with open(os.path.join(folder, full_name), "wb") as fh:
+            fh.write(f["raw"])
+        if f["art"] == "gesicht":
+            x0, y0, x1, y1 = f["box"]
+            crop = f["img"][y0:y1, x0:x1]
+        else:
+            crop = verkleinern(f["img"])
         cv2.imwrite(os.path.join(folder, crop_name), crop,
                     [cv2.IMWRITE_JPEG_QUALITY, 92])
-        scored.append({"offset": off, "score": round(score, 1), "art": art,
-                       "voll": full_name, "ausschnitt": crop_name})
-        log.info("%+.1f s: %s, Wert %.1f", off, art, score)
+        eintrag = {"offset": off, "score": round(f["score"], 1),
+                   "art": f["art"], "voll": full_name,
+                   "ausschnitt": crop_name}
+        scored.append(eintrag)
+        f["eintrag"] = eintrag
 
-    best = max(scored, key=lambda s: s["score"])
-    if best["score"] <= 0:  # nichts erkannt: Bild bei -1 s nehmen
-        best = min(scored, key=lambda s: abs(s["offset"] + 1.0))
-        best["art"] = "unbestimmt"
-    for name in ("voll", "ausschnitt"):
-        shutil.copyfile(os.path.join(folder, best[name]),
-                        os.path.join(folder, f"beste_{name}.jpg"))
+    if best_frame is not None:
+        e = best_frame["eintrag"]
+        best = dict(e)
+        best["quelle"] = quelle
+        if quelle == "vollbild":
+            best["art"] = "unbestimmt"
+        for name in ("voll", "ausschnitt"):
+            shutil.copyfile(os.path.join(folder, e[name]),
+                            os.path.join(folder, f"beste_{name}.jpg"))
+    else:
+        # Frigates zugeschnittenes Personenfoto
+        with open(os.path.join(folder, "beste_voll.jpg"), "wb") as fh:
+            fh.write(frigate_raw)
+        h, w = frigate_img.shape[:2]
+        kl = frigate_img
+        if max(h, w) > 1200:
+            k = 1200.0 / max(h, w)
+            kl = cv2.resize(frigate_img, None, fx=k, fy=k,
+                            interpolation=cv2.INTER_AREA)
+        cv2.imwrite(os.path.join(folder, "beste_ausschnitt.jpg"), kl,
+                    [cv2.IMWRITE_JPEG_QUALITY, 92])
+        best = {"offset": None, "score": round(ev_score or 0.0, 1),
+                "art": "person", "voll": "beste_voll.jpg",
+                "ausschnitt": "beste_ausschnitt.jpg", "quelle": "frigate"}
 
     name = person_name
     meta = {"ts": ts, "zeit": t.isoformat(timespec="seconds"), "name": name,
