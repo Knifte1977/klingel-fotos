@@ -12,6 +12,7 @@ MQTT-Themen:
 """
 import datetime as dt
 import json
+import math
 import logging
 import os
 import queue
@@ -159,11 +160,15 @@ def fetch_frame(ts):
 
 
 def _zahl(wert):
-    """Wandelt in float um; None bei fehlendem oder ungueltigem Wert."""
-    try:
-        return float(wert) if wert is not None else None
-    except (TypeError, ValueError):
+    """Wandelt in float um; None bei fehlendem oder ungueltigem Wert
+    (auch NaN und unendlich, z. B. "nan"/"inf")."""
+    if wert is None or isinstance(wert, bool):
         return None
+    try:
+        z = float(wert)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return z if math.isfinite(z) else None
 
 
 def _sub_label(e):
