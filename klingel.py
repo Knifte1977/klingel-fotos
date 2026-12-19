@@ -9,6 +9,10 @@ MQTT-Themen:
   klingel/ring    <- Home Assistant: {"ts": <Unix-Zeit des Klingelns>}
   klingel/result  -> fertig: {"ts":..., "name":..., "zeit":..., "ordner":...}
   klingel/state, klingel/attributes, klingel/image/1..N  -> Verlauf (Discovery)
+
+Ablage: je Klingeln ein Ordner "JJJJ-MM-TT_HH-MM-SS_<Name>" in DATA_DIR (Name
+gesaeubert, siehe name_fuer_ordner). Aeltere Ordner ohne Namen werden beim
+Start anhand ihrer meta.json umbenannt (migriere_ordner).
 """
 import datetime as dt
 import json
@@ -16,9 +20,11 @@ import math
 import logging
 import os
 import queue
+import re
 import shutil
 import threading
 import time
+import unicodedata
 
 import cv2
 import numpy as np
@@ -45,6 +51,12 @@ MQTT_USER = os.environ.get("MQTT_USER", "")
 MQTT_PASS = os.environ.get("MQTT_PASS", "")
 
 log = logging.getLogger("klingel")
+
+# Ereignis-Ordner: Zeitschluessel (erste 19 Zeichen), optional "_<Name>"
+ORDNER_RE = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)(?:_(.+))?$")
+ALT_RE = re.compile(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d$")  # alt, ohne Namen
+NAME_MAX = 30        # hoechstens so viele Zeichen Name im Ordnernamen
+TEMP_PRAEFIX = ".neu_"  # Ordner in Arbeit (versteckt, HA zeigt ihn nicht)
 
 _face = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml")
@@ -326,6 +338,150 @@ def ausduennen(eintraege, bestes, maximum=MAX_ABGELEGT):
     return [e for e in eintraege if any(e is m for m in muss)]
 
 
+# ----------------------------------------------------------------- Ordner
+def name_fuer_ordner(name):
+    """Name fuer den Ordnernamen: Buchstaben (auch Umlaute/ß), Ziffern und "-"
+    bleiben, alles andere (Leerzeichen, "_", Satz- und HTML-Zeichen) wird "-";
+    mehrere "-" werden zu einem, "-" am Rand entfaellt, hoechstens NAME_MAX
+    Zeichen. "_" ist der Trenner zum Zeitstempel und kommt nie im Namen vor.
+    Liefert "" bei fehlendem Namen."""
+    if not isinstance(name, str):
+        return ""
+    name = unicodedata.normalize("NFC", name)
+    s = "".join(c if c.isalpha() or c in "0123456789-" else "-" for c in name)
+    s = re.sub(r"-{2,}", "-", s).strip("-")
+    return s[:NAME_MAX].strip("-")
+
+
+def ordner_fuer(zeitschluessel, name):
+    """"JJJJ-MM-TT_HH-MM-SS" + "_<Name>" (ohne Suffix, wenn der Name leer ist)."""
+    n = name_fuer_ordner(name)
+    return f"{zeitschluessel}_{n}" if n else zeitschluessel
+
+
+def zeitschluessel(ordner):
+    """Die ersten 19 Zeichen (JJJJ-MM-TT_HH-MM-SS) eines Ereignis-Ordners, sonst None."""
+    m = ORDNER_RE.match(ordner) if isinstance(ordner, str) else None
+    return m.group(1) if m else None
+
+
+def ereignis_ordner():
+    """Alle Ereignis-Ordner in DATA (alt und neu) als Liste von Namen."""
+    try:
+        return [e.name for e in os.scandir(DATA)
+                if zeitschluessel(e.name) and e.is_dir(follow_symlinks=False)]
+    except OSError as err:
+        log.warning("Datenordner nicht lesbar: %s", err)
+        return []
+
+
+def finde_ordner(ordner):
+    """Vorhandener Ordner zu einem (evtl. alten) Namen: der exakte Name, sonst
+    ein Ordner mit gleichem Zeitschluessel. None, wenn keiner existiert."""
+    if not isinstance(ordner, str) or not ordner:
+        return None
+    if os.path.isdir(os.path.join(DATA, ordner)):
+        return ordner
+    key = zeitschluessel(ordner)
+    if not key:
+        return None
+    treffer = sorted(n for n in ereignis_ordner() if zeitschluessel(n) == key)
+    return treffer[-1] if treffer else None
+
+
+def ordner_einsetzen(tmp, ordner):
+    """Macht den fertig gefuellten Arbeitsordner `tmp` zu DATA/<ordner>.
+    Vorhandene Ordner mit gleichem Zeitschluessel (dasselbe Klingeln erneut
+    verarbeitet, ggf. mit anderem oder ohne Namen) werden ersetzt."""
+    key = zeitschluessel(ordner)
+    for n in ereignis_ordner():
+        if zeitschluessel(n) == key:
+            log.info("Ersetze vorhandenen Ordner %s", n)
+            try:
+                shutil.rmtree(os.path.join(DATA, n))
+            except OSError as err:
+                log.warning("Ordner %s nicht loeschbar: %s", n, err)
+    os.rename(tmp, os.path.join(DATA, ordner))
+
+
+def migriere_ordner():
+    """Benennt alte Ordner "JJJJ-MM-TT_HH-MM-SS" in "..._<Name>" um (Name aus
+    meta.json). Ohne lesbaren Namen bleibt der Ordner, wie er ist. Ist der
+    Zielname schon vergeben, bleibt der alte Ordner ebenfalls unveraendert.
+    Entfernt ausserdem liegengebliebene Arbeitsordner. Liefert die Anzahl
+    umbenannter Ordner; wirft nie."""
+    umbenannt = 0
+    try:
+        eintraege = list(os.scandir(DATA))
+    except OSError as err:
+        log.warning("Migration: Datenordner nicht lesbar: %s", err)
+        return 0
+    for e in eintraege:
+        try:
+            if not e.is_dir(follow_symlinks=False):
+                continue
+            if e.name.startswith(TEMP_PRAEFIX):
+                log.info("Entferne unfertigen Ordner %s", e.name)
+                shutil.rmtree(e.path, ignore_errors=True)
+                continue
+            if not ALT_RE.match(e.name):
+                continue
+            with open(os.path.join(e.path, "meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            neu = ordner_fuer(e.name, meta.get("name") if isinstance(meta, dict) else None)
+            if neu == e.name:
+                continue  # kein Name
+            ziel = os.path.join(DATA, neu)
+            if os.path.exists(ziel):
+                log.warning("Migration: %s nicht umbenannt, %s gibt es schon", e.name, neu)
+                continue
+            os.rename(e.path, ziel)
+            umbenannt += 1
+        except FileNotFoundError:
+            continue  # ohne meta.json: Ordner bleibt
+        except (OSError, ValueError) as err:
+            log.warning("Migration: %s uebersprungen (%s)", e.name, err)
+        except Exception:  # nie abstuerzen
+            log.exception("Migration: %s uebersprungen", e.name)
+    log.info("Migration: %d Ordner auf Namen im Ordnernamen umbenannt", umbenannt)
+    return umbenannt
+
+
+def verlauf_umstellen(datei):
+    """Stellt das Feld "ordner" in verlauf.json auf die vorhandenen Ordner um
+    (z. B. nach der Migration alt -> mit Namen). Liefert die Zahl der
+    geaenderten Eintraege; wirft nie."""
+    try:
+        with open(datei, encoding="utf-8") as f:
+            verlauf = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as err:
+        log.warning("verlauf.json nicht lesbar: %s", err)
+        return 0
+    if not isinstance(verlauf, list):
+        return 0
+    geaendert = 0
+    for e in verlauf:
+        if not isinstance(e, dict):
+            continue
+        vorhanden = finde_ordner(e.get("ordner"))
+        if vorhanden and vorhanden != e.get("ordner"):
+            e["ordner"] = vorhanden
+            geaendert += 1
+    if geaendert:
+        try:
+            tmp = datei + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(verlauf, f, ensure_ascii=False)
+            os.replace(tmp, datei)
+        except OSError as err:
+            log.warning("verlauf.json nicht schreibbar: %s", err)
+            return 0
+        log.info("verlauf.json: %d Eintraege auf neue Ordnernamen umgestellt", geaendert)
+    return geaendert
+
+
 # ---------------------------------------------------------------- Ablauf
 def process_ring(ts, publisher, now=None):
     now = now or time.time()
@@ -392,9 +548,14 @@ def process_ring(ts, publisher, now=None):
     if len(behalten) < len(frames):
         log.info("%d von %d Bildern abgelegt", len(behalten), len(frames))
 
+    # Der Name steht schon fest: Ordner gleich mit Namen anlegen. Geschrieben
+    # wird in einen versteckten Arbeitsordner, der erst am Ende (vor dem
+    # Veroeffentlichen) den endgueltigen Namen bekommt.
     t = dt.datetime.fromtimestamp(ts)
-    folder = os.path.join(DATA, t.strftime("%Y-%m-%d_%H-%M-%S"))
-    os.makedirs(folder, exist_ok=True)
+    ordner = ordner_fuer(t.strftime("%Y-%m-%d_%H-%M-%S"), person_name)
+    folder = os.path.join(DATA, TEMP_PRAEFIX + ordner)
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
 
     scored = []
     for i, f in enumerate(behalten):
@@ -444,21 +605,24 @@ def process_ring(ts, publisher, now=None):
 
     name = person_name
     meta = {"ts": ts, "zeit": t.isoformat(timespec="seconds"), "name": name,
-            "ort": LOCATION, "bestes": best, "bilder": scored}
+            "ort": LOCATION, "ordner": ordner, "bestes": best, "bilder": scored}
     with open(os.path.join(folder, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
+    ordner_einsetzen(folder, ordner)
 
     publisher.add_history({"ts": ts, "zeit": meta["zeit"], "name": name,
-                           "ort": LOCATION,
-                           "ordner": os.path.basename(folder)})
+                           "ort": LOCATION, "ordner": ordner})
     publisher.result({"ts": ts, "name": name, "zeit": meta["zeit"],
-                      "ort": LOCATION, "ordner": os.path.basename(folder),
+                      "ort": LOCATION, "ordner": ordner,
                       "art": best["art"]})
     cleanup()
     return meta
 
 
 def cleanup():
+    """Loescht Ordner, die laenger als KEEP_DAYS nicht geaendert wurden (nach
+    Aenderungszeit, nicht nach dem Namen: alte und neue Ordnernamen gleich).
+    Umbenennen (Migration) aendert die Aenderungszeit eines Ordners nicht."""
     limit = time.time() - KEEP_DAYS * 86400
     for entry in os.scandir(DATA):
         if entry.is_dir() and entry.stat().st_mtime < limit:
@@ -493,7 +657,12 @@ class Publisher:
             "icon": "mdi:doorbell", "device": dev}), retain=True)
 
     def add_history(self, entry):
-        self.history = ([entry] + self.history)[:max(SLOTS, 20)]
+        # dasselbe Klingeln (gleicher Zeitschluessel) nur einmal im Verlauf
+        key = zeitschluessel(entry.get("ordner"))
+        rest = [e for e in self.history
+                if not (key and isinstance(e, dict)
+                        and zeitschluessel(e.get("ordner")) == key)]
+        self.history = ([entry] + rest)[:max(SLOTS, 20)]
         with open(self.hist_file, "w", encoding="utf-8") as f:
             json.dump(self.history, f, ensure_ascii=False)
         self.publish_history()
@@ -501,10 +670,12 @@ class Publisher:
     def publish_history(self):
         events = []
         for i, e in enumerate(self.history[:SLOTS], start=1):
+            # alter Name ohne Suffix -> vorhandener Ordner mit gleichem Zeitschluessel
+            ordner = finde_ordner(e["ordner"]) or e["ordner"]
             events.append({"slot": i, "zeit": e["zeit"], "name": e["name"],
                            "ort": e.get("ort", LOCATION),
-                           "ordner": e["ordner"]})
-            path = os.path.join(DATA, e["ordner"], "beste_ausschnitt.jpg")
+                           "ordner": ordner})
+            path = os.path.join(DATA, ordner, "beste_ausschnitt.jpg")
             img = cv2.imread(path)
             if img is None:
                 continue
@@ -532,6 +703,12 @@ def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     os.makedirs(DATA, exist_ok=True)
+    # Vor dem Laden des Verlaufs und vor der MQTT-Verbindung (on_connect
+    # veroeffentlicht den Verlauf): so hat der veroeffentlichte Stand schon
+    # die neuen Ordnernamen.
+    migriere_ordner()
+    verlauf_umstellen(os.path.join(DATA, "verlauf.json"))
+    cleanup()
     try:
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     except AttributeError:
@@ -567,7 +744,6 @@ def main():
     client.on_message = on_message
     client.connect(MQTT_HOST, MQTT_PORT, 60)
     client.loop_start()
-    cleanup()
     while True:
         ts = jobs.get()
         try:

@@ -21,8 +21,9 @@ mit Foto und einen Klingel-Verlauf im Dashboard.
    auf das Gesicht. Sonst nimmt das Programm Frigates zugeschnittenes Personenfoto des Ereignisses, und wenn auch das
    fehlt, das schärfste Gesamtbild nahe am Klingeln. Als „beste_*.jpg“ markiert, in `meta.json` steht die Quelle
    (`gesicht`, `frigate` oder `vollbild`).
-5. Alles landet in `/data/<Datum_Uhrzeit>/` (höchstens 15 Bilder als Voll- und Ausschnittbild, `meta.json`; der
-   Ausschnitt ist bei Gesicht der Gesichtszuschnitt, sonst das verkleinerte Gesamtbild); Aufbewahrung 7 Tage.
+5. Alles landet in `/data/<Datum_Uhrzeit>_<Name>/` (höchstens 15 Bilder als Voll- und Ausschnittbild, `meta.json`;
+   der Ausschnitt ist bei Gesicht der Gesichtszuschnitt, sonst das verkleinerte Gesamtbild); Aufbewahrung 7 Tage
+   (nach Änderungszeit des Ordners). Aufbau siehe [Ordnerstruktur](#ordnerstruktur).
 6. Der Name kommt aus Frigates Gesichtserkennung (`sub_label`, sonst „Unbekannt“). Berücksichtigt werden alle
    Personen-Ereignisse, die sich mit dem Zeitraum 12 s vor bis 6 s nach dem Klingeln überschneiden – auch solche, die
    schon deutlich vorher begonnen haben (Abfrage bis 3 Minuten zurück). Ein erkannter Name gewinnt gegenüber Ereignissen
@@ -30,6 +31,39 @@ mit Foto und einen Klingel-Verlauf im Dashboard.
    Ereignis mit Zeiten relativ zum Klingeln.
 7. Ausgabe per MQTT: `klingel/result` und per MQTT-Discovery `image.klingel_foto_1…5` sowie
    `sensor.klingel_verlauf` (Attribut `events`) für Dashboards.
+
+## Ordnerstruktur
+
+```
+/data/
+  verlauf.json                      # letzte Ereignisse (Quelle für sensor.klingel_verlauf)
+  2026-12-19_16-09-38_Anna/         # JJJJ-MM-TT_HH-MM-SS_<Name>
+    beste_ausschnitt.jpg, beste_voll.jpg
+    ausschnitt_00_-1.0s.jpg, voll_00_-1.0s.jpg, …
+    meta.json                       # name (mit Leerzeichen), ordner, zeit, bestes, bilder
+  2026-12-19_17-30-05_Unbekannt/    # ohne erkannten Namen
+```
+
+- **Name im Ordnernamen:** Home Assistant liefert aus Medienordnern nur Bilder, Audio und Video aus, keine
+  `meta.json`. Ordner- und Dateinamen sind dagegen über die Medienquelle lesbar; so kann ein Dashboard den Namen
+  auch zu älteren Aufnahmen anzeigen.
+- **Säuberung:** Buchstaben (auch Umlaute und ß), Ziffern und `-` bleiben, Leerzeichen und alle anderen Zeichen
+  werden zu `-` (mehrere hintereinander zu einem), höchstens 30 Zeichen. `_` kommt im Namen nie vor, es trennt
+  Zeitstempel und Name: Die ersten 19 Zeichen sind immer der Zeitstempel. Aus „Anna Lena“ wird `…_Anna-Lena`;
+  der Originalname steht weiter in `meta.json`, `klingel/result` und `sensor.klingel_verlauf`. Ohne Namen
+  entfällt der Teil `_<Name>`.
+- **Ablauf:** Der Container schreibt zuerst in einen versteckten Arbeitsordner (`.neu_…`) und gibt ihm erst am Ende
+  den endgültigen Namen, bevor er `klingel/result` und den Verlauf veröffentlicht. Wird dasselbe Klingeln noch
+  einmal verarbeitet (gleicher Zeitstempel), ersetzt der neue Ordner den alten, auch wenn der Name anders ist; im
+  Verlauf steht es nur einmal.
+- **Migration nach dem Update:** Beim Start benennt der Container alle alten Ordner `JJJJ-MM-TT_HH-MM-SS` anhand
+  ihrer `meta.json` in `JJJJ-MM-TT_HH-MM-SS_<Name>` um und stellt `verlauf.json` auf die neuen Namen um, bevor er
+  den Verlauf per MQTT veröffentlicht. Ordner ohne lesbare `meta.json` oder ohne Namen bleiben, wie sie sind;
+  gibt es den Zielnamen schon, bleibt der alte Ordner ebenfalls unverändert (Warnung im Log). Das Log meldet
+  „Migration: N Ordner … umbenannt“. Der Schritt ist wiederholbar und ändert beim zweiten Start nichts mehr.
+- **Dashboards:** Wer Ordnernamen auswertet, sollte nur die ersten 19 Zeichen als Zeitstempel nehmen und alte
+  Namen ohne Suffix weiter akzeptieren. Eine Dashboard-Galerie, die das Muster fest auf `JJJJ-MM-TT_HH-MM-SS`
+  prüft, zuerst anpassen, dann den Container aktualisieren.
 
 ## Voraussetzungen
 
