@@ -118,6 +118,10 @@ def verkleinern(img, breite=KLEIN_BREITE):
 
 # ---------------------------------------------------------------- Frigate
 MAX_ANTWORT = 25 * 1024 * 1024  # groessere Bildantworten werden verworfen
+SUCHE_VOR = 180.0    # Ereignisse abfragen, die bis zu so viele Sekunden vor dem Klingeln begannen
+SUCHE_NACH = 30.0    # ... und bis so viele Sekunden danach
+RELEVANT_VOR = 12.0  # relevant ist, wer sich mit [Klingeln-12 s, Klingeln+6 s] ueberschneidet
+RELEVANT_NACH = 6.0
 
 
 def decode_antwort(r, was):
@@ -154,17 +158,55 @@ def fetch_frame(ts):
     return decode_antwort(r, "Bild %.2f" % ts)
 
 
-def frigate_person(ts):
-    """Fragt Frigates Personen-Ereignis rund um das Klingeln ab.
+def _zahl(wert):
+    """Wandelt in float um; None bei fehlendem oder ungueltigem Wert."""
+    try:
+        return float(wert) if wert is not None else None
+    except (TypeError, ValueError):
+        return None
 
-    Liefert (name, start, ende, ereignis_id, top_score). Frigate erkennt
-    Personen auch im Dunkeln (IR) zuverlaessig. start/ende umfassen alle
-    gefundenen Ereignisse; id und top_score gehoeren zum Ereignis mit dem
-    hoechsten top_score. Ohne Ereignis sind start/ende/id/top_score None."""
+
+def _sub_label(e):
+    """Name und Score aus Frigates sub_label. Formate: "Name", ["Name", score],
+    {"name": "Name", "score": ...}. Liefert (name, score) oder (None, None)."""
+    sub = e.get("sub_label")
+    score = None
+    if isinstance(sub, (list, tuple)):
+        score = _zahl(sub[1]) if len(sub) > 1 else None
+        sub = sub[0] if sub else None
+    elif isinstance(sub, dict):
+        score = _zahl(sub.get("score"))
+        sub = sub.get("name")
+    if score is None:
+        score = _zahl((e.get("data") or {}).get("sub_label_score")) \
+            if isinstance(e.get("data"), dict) else None
+    if not isinstance(sub, str):
+        return None, None
+    sub = sub.strip()
+    if not sub or sub.lower() in ("none", "null", "unknown", "unbekannt"):
+        return None, None
+    return sub, score
+
+
+def frigate_person(ts):
+    """Fragt Frigates Personen-Ereignisse rund um das Klingeln ab.
+
+    Frigates Parameter "after" filtert nach dem Beginn des Ereignisses. Ein
+    Besucher, der schon laenger vor der Tuer steht, begann aber oft deutlich
+    vor dem Klingeln. Deshalb wird weit gefasst abgefragt (SUCHE_VOR/NACH) und
+    danach selbst gefiltert: relevant sind Ereignisse, die sich mit
+    [ts-RELEVANT_VOR, ts+RELEVANT_NACH] ueberschneiden. Laufende Ereignisse
+    (ohne end_time) gelten bis ts+SUCHE_NACH.
+
+    Liefert (name, start, ende, ereignis_id, top_score). start/ende umfassen
+    alle relevanten Ereignisse; id und top_score gehoeren zum relevanten
+    Ereignis mit dem hoechsten top_score. Ohne relevantes Ereignis sind
+    start/ende/id/top_score None."""
     try:
         r = requests.get(f"{FRIGATE}/api/events", params={
             "cameras": CAMERA, "labels": "person",
-            "after": ts - 15, "before": ts + 30, "limit": 10}, timeout=15)
+            "after": ts - SUCHE_VOR, "before": ts + SUCHE_NACH, "limit": 50},
+            timeout=15)
         if r.status_code != 200:
             log.warning("Namenssuche: HTTP %s", r.status_code)
             return "Unbekannt", None, None, None, None
@@ -175,28 +217,52 @@ def frigate_person(ts):
     if not isinstance(events, list):
         log.warning("Namenssuche: unerwartete Antwort von Frigate")
         return "Unbekannt", None, None, None, None
-    name, start, end = "Unbekannt", None, None
-    best_id, best_top = None, None
+    start = end = None
+    best_id = best_top = None
+    namen = []  # (name, score, top_score, reihenfolge)
+    anzahl = 0  # relevante Ereignisse
     for e in events:
         if not isinstance(e, dict):
             continue
-        sub = e.get("sub_label")
-        if isinstance(sub, list):
-            sub = sub[0] if sub else None
-        s0 = e.get("start_time")
-        s1 = e.get("end_time") or (s0 + 10 if s0 else None)
-        if s0 is not None:
-            start = s0 if start is None else min(start, s0)
-            end = s1 if end is None else max(end, s1)
-        if sub and name == "Unbekannt":
-            name = str(sub)
-        top = (e.get("data") or {}).get("top_score", e.get("top_score"))
-        try:
-            top = float(top) if top is not None else None
-        except (TypeError, ValueError):
-            top = None
+        s0 = _zahl(e.get("start_time"))
+        if s0 is None:
+            continue  # ohne Beginn nicht zeitlich einzuordnen
+        s1 = _zahl(e.get("end_time"))
+        laeuft = s1 is None
+        if laeuft:
+            s1 = ts + SUCHE_NACH
+        if s0 > ts + RELEVANT_NACH or s1 < ts - RELEVANT_VOR:
+            continue  # anderer Besucher (vorher) oder erst spaeter
+        sub, sub_score = _sub_label(e)
+        top = _zahl((e.get("data") or {}).get("top_score")
+                    if isinstance(e.get("data"), dict) else None)
+        if top is None:
+            top = _zahl(e.get("top_score"))
+        log.info("Frigate-Ereignis %s: %+.1f s bis %s, Name %s, top_score %s",
+                 str(e.get("id") or "?")[:20], s0 - ts,
+                 "laeuft" if laeuft else "%+.1f s" % (s1 - ts),
+                 sub or "-", "%.2f" % top if top is not None else "-")
+        anzahl += 1
+        start = s0 if start is None else min(start, s0)
+        end = s1 if end is None else max(end, s1)
+        if sub:
+            namen.append((sub, sub_score, top, len(namen)))
         if e.get("id") and (best_id is None or (top or 0) > (best_top or 0)):
             best_id, best_top = e["id"], top
+    name = "Unbekannt"
+    if namen:
+        # 1. hoechster Score des Namens, 2. hoechster top_score, 3. der erste
+        mit_score = [n for n in namen if n[1] is not None]
+        if mit_score:
+            name = max(mit_score, key=lambda n: (n[1], -n[3]))[0]
+        else:
+            mit_top = [n for n in namen if n[2] is not None]
+            name = (max(mit_top, key=lambda n: (n[2], -n[3])) if mit_top
+                    else namen[0])[0]
+    kandidaten = sorted({n[0] for n in namen})
+    log.info("Namenssuche: %d relevante(s) Ereignis(se), gewaehlter Name %s%s",
+             anzahl, name, " (Kandidaten: %s)" % ", ".join(kandidaten)
+             if len(kandidaten) > 1 else "")
     return name, start, end, best_id, best_top
 
 

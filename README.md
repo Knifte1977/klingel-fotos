@@ -23,7 +23,11 @@ mit Foto und einen Klingel-Verlauf im Dashboard.
    (`gesicht`, `frigate` oder `vollbild`).
 5. Alles landet in `/data/<Datum_Uhrzeit>/` (höchstens 15 Bilder als Voll- und Ausschnittbild, `meta.json`; der
    Ausschnitt ist bei Gesicht der Gesichtszuschnitt, sonst das verkleinerte Gesamtbild); Aufbewahrung 7 Tage.
-6. Der Name kommt aus Frigates Gesichtserkennung (sonst „Unbekannt“).
+6. Der Name kommt aus Frigates Gesichtserkennung (`sub_label`, sonst „Unbekannt“). Berücksichtigt werden alle
+   Personen-Ereignisse, die sich mit dem Zeitraum 12 s vor bis 6 s nach dem Klingeln überschneiden – auch solche, die
+   schon deutlich vorher begonnen haben (Abfrage bis 3 Minuten zurück). Ein erkannter Name gewinnt gegenüber Ereignissen
+   ohne Namen; bei mehreren Namen der mit der höchsten Erkennungssicherheit. Das Log listet jedes berücksichtigte
+   Ereignis mit Zeiten relativ zum Klingeln.
 7. Ausgabe per MQTT: `klingel/result` und per MQTT-Discovery `image.klingel_foto_1…5` sowie
    `sensor.klingel_verlauf` (Attribut `events`) für Dashboards.
 
